@@ -1,5 +1,6 @@
-__pycache__/
-*.pyc
 sniper_keys.txt
 .env
+.env.*
+__pycache__/
+*.pyc
 .venv/
