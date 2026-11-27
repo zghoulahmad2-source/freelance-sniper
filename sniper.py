@@ -1,6 +1,7 @@
 import sys
 
-sys.stdout.reconfigure(line_buffering=True)
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(line_buffering=True)
 
 import hashlib
 import html
@@ -17,82 +18,37 @@ from curl_cffi import requests as cffi_requests
 from google import genai
 
 # ==============================================================================
-# 1. Runtime Configuration & Strict TEST_MODE Guard
+# 1. Runtime Configuration & Strict Manual-Only TEST_MODE Guard
 # ==============================================================================
-START_TIME = time.monotonic()
+START_MONO = time.monotonic()
 MAX_RUNTIME_SECONDS = 480
-SEEN_FILE = "seen_jobs.json"
-MAX_SEEN_IDS = 1500
-
-MIN_BUDGET_USD = 30
-MIN_HOURLY_USD = 10
-MAX_BIDS = 15
-MAX_JOB_AGE_MINUTES = 45
-MIN_SCORE_TO_NOTIFY = 7
-GOLD_SCORE_THRESHOLD = 9
 MAX_BATCH_SIZE = 10
 MAX_ALERTS_PER_RUN = 5
+MAX_SEEN_CAP = 1500
+MIN_SCORE_TO_SEND = 7
+GOLD_SCORE_THRESHOLD = 9
+SEEN_FILE = "seen_jobs.json"
+
+GITHUB_EVENT_NAME = os.getenv("GITHUB_EVENT_NAME", "").strip().lower()
+INPUT_TEST_MODE = os.getenv("INPUT_TEST_MODE", "false").strip().lower()
+TEST_MODE = (GITHUB_EVENT_NAME == "workflow_dispatch" and INPUT_TEST_MODE == "true")
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 DISCORD_WEBHOOK_GOLD = os.getenv("DISCORD_WEBHOOK_GOLD", "").strip()
-DISCORD_WEBHOOK_NORMAL = os.getenv("DISCORD_WEBHOOK_NORMAL", "").strip()
+DISCORD_WEBHOOK_NORMAL = os.getenv("DISCORD_WEBHOOK_NORMAL", "").strip() or DISCORD_WEBHOOK_GOLD
 
-GITHUB_EVENT_NAME = os.getenv("GITHUB_EVENT_NAME", "").strip().lower()
-INPUT_TEST_MODE = os.getenv("INPUT_TEST_MODE", "").strip().lower()
-RAW_TEST_MODE = os.getenv("TEST_MODE", "").strip().lower()
-
-if GITHUB_EVENT_NAME == "schedule":
-    TEST_MODE = False
-elif GITHUB_EVENT_NAME == "workflow_dispatch":
-    TEST_MODE = INPUT_TEST_MODE == "true"
-else:
-    TEST_MODE = RAW_TEST_MODE == "true"
+TIER_BADGES = {
+    1: "🥇 المستوى 1 — سوق عربي/خليجي",
+    2: "🥈 المستوى 2 — عملاء مباشرين",
+    3: "🥉 المستوى 3 — عقود تقنية عن بُعد",
+}
 
 # ==============================================================================
-# 2. Target Niches, Keyword Filters & Freelancer Profile
+# 2. Gemini Dynamic Discovery, Priority Chains & DEAD_MODELS Memory
 # ==============================================================================
-FREELANCER_PROFILE = (
-    "Industrial Engineer & Automation Specialist with deep expertise in: "
-    "1) Excel VBA & Macros Automation, "
-    "2) Power BI & Interactive Data Dashboards (DAX, Power Query, KPI tracking), "
-    "3) Python Automation & Scripting (APIs, workflows, reporting), "
-    "4) Web Scraping & Data Cleaning (BeautifulSoup, Playwright, Pandas, ETL)."
-)
-
-NICHE_KEYWORDS = [
-    "excel", "vba", "macro", "macros", "spreadsheet", "google sheet", "apps script",
-    "power bi", "powerbi", "dax", "power query", "dashboard", "kpi", "data visual",
-    "python", "automation", "automate", "scripting", "script", "bot", "workflow",
-    "scraping", "scraper", "web scrape", "crawler", "beautifulsoup", "selenium",
-    "playwright", "data clean", "data extraction", "pandas", "etl", "csv", "json",
-    "api integration", "inventory", "erp", "report automation",
-    "إكسل", "اكسل", "ماكرو", "باور بي", "بايثون", "أتمتة", "اتمتة", "أتمته",
-    "سكربت", "كشط", "سحب بيانات", "استخراج بيانات", "تنظيف بيانات", "تحليل بيانات",
-    "لوحة تحكم", "داشبورد", "جرد", "مخزون", "تقارير تفاعلية", "جداول بيانات",
-]
-
-STRONG_NICHE_KEYWORDS = [
-    "vba", "macro", "power bi", "powerbi", "dax", "python", "scraping", "scraper",
-    "automation", "automate", "pandas", "playwright", "selenium", "data clean",
-    "بايثون", "ماكرو", "أتمتة", "اتمتة", "باور بي", "كشط", "سحب بيانات", "إكسل", "اكسل",
-]
-
-JUNK_KEYWORDS = [
-    "wordpress theme", "logo design", "video editing", "video editor", "adult",
-    "crypto scam", "photoshop", "illustrator", "after effects", "premiere pro",
-    "tiktok edit", "instagram reel", "voice over", "homework", "assignment",
-    "essay writing", "thesis", "3d character", "unity game", "unreal engine",
-    "interior design", "shopify theme", "nft mint", "forex signal", "betting",
-    "تصميم شعار", "مونتاج", "فوتوشوب", "تعليق صوتي", "كتابة مقالات", "حل واجب",
-    "بحث جامعي", "تصميم بوستات", "ووردبريس",
-]
-
-# ==============================================================================
-# 3. Dynamic Gemini Model Discovery, Priorities & DEAD_MODELS
-# ==============================================================================
-EXCLUDED_PATTERNS = (
-    "gemini-1.",
+EXCLUDED_MODEL_SUBSTRINGS = (
     "gemini-2.",
+    "gemini-1.",
     "embedding",
     "imagen",
     "veo",
@@ -102,6 +58,8 @@ EXCLUDED_PATTERNS = (
     "robotics",
     "computer-use",
     "learnlm",
+    "vision",
+    "bisociative",
 )
 
 LIGHT_PRIORITY = [
@@ -111,8 +69,8 @@ LIGHT_PRIORITY = [
     "gemini-3.7-flash",
     "gemini-3.6-flash",
     "gemini-3.5-flash",
-    "gemini-3.5-flash-lite",
     "flash",
+    "lite",
 ]
 
 HEAVY_PRIORITY = [
@@ -131,39 +89,119 @@ HEAVY_PRIORITY = [
     "gemini-3.8-flash",
     "gemini-3.7-flash",
     "gemini-3.6-flash",
-    "gemini-3.5-flash",
     "flash",
 ]
 
 DEAD_MODELS = set()
 
+# ==============================================================================
+# 3. Local Zero-Cost Filter Keywords (100% AI-Solvable Niches)
+# ==============================================================================
+STRONG_NICHE_KEYWORDS = [
+    "python", "automation", "automate", "scraping", "scraper", "web scrape",
+    "crawler", "excel", "vba", "macro", "macros", "power bi", "powerbi",
+    "dax", "power query", "sql", "data cleaning", "data clean", "dashboard",
+    "pandas", "api", "webhook", "json", "csv", "bot", "script", "scripting",
+    "etl", "google sheets", "apps script", "selenium", "playwright",
+    "beautifulsoup", "regex", "xml", "report automation",
+    "أتمتة", "اتمتة", "أتمته", "بايثون", "إكسل", "اكسل", "ماكرو",
+    "باور بي آي", "باور بي", "تحليل بيانات", "استخراج بيانات", "سحب بيانات",
+    "تنظيف بيانات", "كشط", "سكربت", "داشبورد", "لوحة تحكم", "برمجة",
+    "بوت", "جداول", "تقارير", "معادلات", "بيانات", "مخزون", "جرد",
+]
+
+REMOTE_CONTRACT_KEYWORDS = [
+    "python", "automation", "data", "excel", "power bi", "scraping",
+    "scraper", "sql", "analytics", "etl", "pandas", "script", "contract",
+    "freelance", "api", "dashboard", "vba",
+]
+
+EXCLUDE_KEYWORDS = [
+    "on-site", "onsite", "relocation", "in-person", "video editing",
+    "video editor", "premiere pro", "after effects", "voiceover", "voice over",
+    "graphic logo", "logo design", "photoshop", "illustrator",
+    "physical delivery", "cold calling", "telemarketing", "door to door",
+    "interior design", "3d character", "unity game", "unreal engine",
+    "tiktok dance", "ugc creator", "field engineer", "driving license",
+    "تصميم شعار", "مونتاج فيديو", "تعليق صوتي", "فوتوشوب", "حضور ميداني",
+    "عمل مكتبي حضوري", "توصيل طلبات", "مبيعات ميدانية", "تصميم معماري",
+    "ديكور داخلي", "مكالمات مبيعات",
+]
+
 
 def time_remaining() -> float:
-    return MAX_RUNTIME_SECONDS - (time.monotonic() - START_TIME)
+    return MAX_RUNTIME_SECONDS - (time.monotonic() - START_MONO)
 
 
-def is_time_budget_ok(min_seconds: float = 25.0) -> bool:
-    remaining = time_remaining()
-    if remaining < min_seconds:
-        print(f"[GUARD] Runtime budget low ({remaining:.1f}s remaining). Stopping safely.")
+def has_time_budget(min_seconds: float = 25.0) -> bool:
+    rem = time_remaining()
+    if rem < min_seconds:
+        print(f"[GUARD] Runtime budget low ({rem:.1f}s left). Stopping gracefully.")
         return False
     return True
 
 
-def discover_models(client: genai.Client) -> dict:
-    """Dynamically list eligible Gemini models and rank them for light & heavy tiers."""
-    print("[GEMINI] Discovering eligible models dynamically via client.models.list()...")
+def clean_html_text(raw: str) -> str:
+    if not raw:
+        return ""
+    soup = BeautifulSoup(raw, "html.parser")
+    text = soup.get_text(" ", strip=True)
+    return re.sub(r"\s+", " ", html.unescape(text)).strip()
+
+
+def short_hash(value: str) -> str:
+    return hashlib.md5(value.encode("utf-8", errors="ignore")).hexdigest()[:12]
+
+
+# ==============================================================================
+# 4. Persistence (seen_jobs.json with Rolling Cap of 1,500 IDs)
+# ==============================================================================
+def load_seen_ids() -> list:
+    if not os.path.exists(SEEN_FILE):
+        return []
+    try:
+        with open(SEEN_FILE, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            raw_list = data.get("seen")
+            if not isinstance(raw_list, list):
+                raw_list = data.get("seen_ids", [])
+            return [str(x) for x in raw_list if x]
+        if isinstance(data, list):
+            return [str(x) for x in data if x]
+        return []
+    except Exception as exc:
+        print(f"[STATE] Could not read {SEEN_FILE}: {exc}")
+        return []
+
+
+def save_seen_ids(seen_list: list) -> None:
+    deduped = list(dict.fromkeys(str(x) for x in seen_list if x))
+    trimmed = deduped[-MAX_SEEN_CAP:]
+    payload = {
+        "seen": trimmed,
+        "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    with open(SEEN_FILE, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, ensure_ascii=False, indent=2)
+    print(f"[STATE] Persisted {len(trimmed)} IDs to {SEEN_FILE} (cap={MAX_SEEN_CAP}).")
+
+
+# ==============================================================================
+# 5. Dynamic Model Discovery & Tiered Gemini Caller
+# ==============================================================================
+def discover_models(client: genai.Client) -> tuple:
+    print("[GEMINI] Dynamically discovering eligible models via client.models.list()...")
     eligible = []
     try:
         for model in client.models.list():
-            raw_name = getattr(model, "name", "") or ""
-            name = raw_name.replace("models/", "").strip()
+            name = (getattr(model, "name", "") or "").replace("models/", "").strip()
             if not name:
                 continue
             low = name.lower()
             if "gemini" not in low:
                 continue
-            if any(pat in low for pat in EXCLUDED_PATTERNS):
+            if any(bad in low for bad in EXCLUDED_MODEL_SUBSTRINGS):
                 continue
             actions = (
                 getattr(model, "supported_actions", None)
@@ -174,35 +212,32 @@ def discover_models(client: genai.Client) -> dict:
                 continue
             eligible.append(name)
     except Exception as exc:
-        print(f"[GEMINI] Failed during client.models.list(): {exc}")
+        print(f"[GEMINI] client.models.list() warning: {exc}")
 
-    def rank_tier(priority_list: list) -> list:
-        ranked = []
-        picked = set()
-        for token in priority_list:
-            matches = [m for m in eligible if token in m.lower() and m not in picked]
+    def rank(priority_tokens: list) -> list:
+        ordered = []
+        used = set()
+        for token in priority_tokens:
+            matches = [m for m in eligible if token in m.lower() and m not in used]
             matches.sort(key=lambda x: (len(x), x))
             for m in matches:
-                ranked.append(m)
-                picked.add(m)
+                ordered.append(m)
+                used.add(m)
         for m in sorted(eligible):
-            if m not in picked:
-                ranked.append(m)
-                picked.add(m)
-        return ranked
+            if m not in used:
+                ordered.append(m)
+                used.add(m)
+        return ordered
 
-    discovered = {
-        "light": rank_tier(LIGHT_PRIORITY),
-        "heavy": rank_tier(HEAVY_PRIORITY),
-    }
-    print(f"[GEMINI] Found {len(eligible)} eligible models.")
-    print(f"[GEMINI] LIGHT top-5: {discovered['light'][:5]}")
-    print(f"[GEMINI] HEAVY top-5: {discovered['heavy'][:5]}")
-    return discovered
+    light_models = rank(LIGHT_PRIORITY)
+    heavy_models = rank(HEAVY_PRIORITY)
+    print(f"[GEMINI] Eligible models found: {len(eligible)}")
+    print(f"[GEMINI] LIGHT top-5: {light_models[:5]}")
+    print(f"[GEMINI] HEAVY top-5: {heavy_models[:5]}")
+    return light_models, heavy_models
 
 
-def parse_json_payload(raw_text: str):
-    """Extract clean JSON object or array from model text response."""
+def extract_json_robust(raw_text: str):
     text = (raw_text or "").strip()
     if not text:
         return None
@@ -213,236 +248,96 @@ def parse_json_payload(raw_text: str):
         return json.loads(text)
     except json.JSONDecodeError:
         pass
-    for left, right in (("[", "]"), ("{", "}")):
-        i = text.find(left)
-        j = text.rfind(right)
-        if i != -1 and j > i:
+    for open_ch, close_ch in (("[", "]"), ("{", "}")):
+        start = text.find(open_ch)
+        end = text.rfind(close_ch)
+        if start != -1 and end > start:
             try:
-                return json.loads(text[i : j + 1])
+                return json.loads(text[start : end + 1])
             except json.JSONDecodeError:
                 continue
     return None
 
 
-def call_gemini_json(client: genai.Client, models_map: dict, tier: str, prompt: str):
-    """Call Gemini with tiered fallback, instant DEAD_MODELS for 404/429, short retry for 503."""
-    candidates = models_map.get(tier, [])
-    if not candidates:
-        print(f"[GEMINI] No models available for tier '{tier}'.")
+def call_gemini_json(client: genai.Client, models: list, tier_label: str, prompt: str):
+    if not models:
+        print(f"[GEMINI] No models available for {tier_label}.")
         return None, None
 
-    for model_name in candidates:
+    for model_name in models:
         if model_name in DEAD_MODELS:
             continue
-        if not is_time_budget_ok(20.0):
+        if not has_time_budget(20.0):
             return None, None
 
         for attempt in range(3):
             try:
-                response = client.models.generate_content(
-                    model=model_name,
-                    contents=prompt,
-                )
+                response = client.models.generate_content(model=model_name, contents=prompt)
                 raw = getattr(response, "text", "") or ""
-                parsed = parse_json_payload(raw)
+                parsed = extract_json_robust(raw)
                 if parsed is not None:
-                    print(f"[GEMINI] Success ({tier}) -> {model_name}")
+                    print(f"[GEMINI] OK ({tier_label}) -> {model_name}")
                     return parsed, model_name
-                print(f"[GEMINI] Invalid JSON from {model_name}; switching to next model.")
+                print(f"[GEMINI] Malformed JSON from {model_name}; switching model.")
                 break
             except Exception as exc:
-                err_low = str(exc).lower()
-                if "404" in err_low or "not found" in err_low:
-                    print(f"[GEMINI] 404 on {model_name} -> added to DEAD_MODELS.")
+                err = str(exc).lower()
+                if "404" in err or "not found" in err:
+                    print(f"[GEMINI] 404 on {model_name} -> DEAD_MODELS.")
                     DEAD_MODELS.add(model_name)
                     break
-                if "429" in err_low or "resource_exhausted" in err_low or "quota" in err_low:
-                    print(f"[GEMINI] 429/Quota on {model_name} -> added to DEAD_MODELS immediately.")
+                if "429" in err or "resource_exhausted" in err or "quota" in err:
+                    print(f"[GEMINI] 429/Quota on {model_name} -> DEAD_MODELS immediately.")
                     DEAD_MODELS.add(model_name)
                     break
-                if "503" in err_low or "unavailable" in err_low or "overloaded" in err_low:
+                if "503" in err or "unavailable" in err or "overloaded" in err:
                     if attempt < 2:
-                        backoff = 3 + (attempt * 2)
-                        print(f"[GEMINI] 503 overload on {model_name}; retry {attempt + 1}/2 in {backoff}s...")
-                        time.sleep(backoff)
+                        wait_s = 3 if attempt == 0 else 6
+                        print(f"[GEMINI] 503 on {model_name} (retry {attempt + 1}/2 in {wait_s}s)...")
+                        time.sleep(wait_s)
                         continue
-                    print(f"[GEMINI] 503 persisted on {model_name}; switching to next model.")
+                    print(f"[GEMINI] 503 persisted on {model_name}; falling back.")
                     break
-                print(f"[GEMINI] Unexpected error on {model_name}: {exc}")
+                print(f"[GEMINI] Error on {model_name}: {exc}")
                 break
 
-    print(f"[GEMINI] All candidate models exhausted for tier '{tier}'.")
+    print(f"[GEMINI] All models exhausted for {tier_label}.")
     return None, None
 
 
 # ==============================================================================
-# 4. Persistence Layer (seen_jobs.json with Rolling Cap of 1,500 IDs)
+# 6. ALL 7 FREE JOB SOURCES (3 Priority Tiers — Isolated try/except + Timeouts)
 # ==============================================================================
-def load_seen_ids() -> list:
-    if not os.path.exists(SEEN_FILE):
-        return []
-    try:
-        with open(SEEN_FILE, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-        if isinstance(data, dict) and isinstance(data.get("seen_ids"), list):
-            return [str(x) for x in data["seen_ids"]]
-        if isinstance(data, list):
-            return [str(x) for x in data]
-        return []
-    except Exception as exc:
-        print(f"[STATE] Could not parse {SEEN_FILE}: {exc}")
-        return []
-
-
-def save_seen_ids(seen_list: list) -> None:
-    deduped = list(dict.fromkeys(str(x) for x in seen_list))
-    trimmed = deduped[-MAX_SEEN_IDS:]
-    payload = {
-        "seen_ids": trimmed,
-        "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    }
-    with open(SEEN_FILE, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, ensure_ascii=False, indent=2)
-    print(f"[STATE] Saved {len(trimmed)} IDs to {SEEN_FILE} (rolling cap={MAX_SEEN_IDS}).")
-
-
-# ==============================================================================
-# 5. Multi-Platform Free Job Scrapers (Graceful Isolation per Source)
-# ==============================================================================
-def clean_html(raw_html: str) -> str:
-    if not raw_html:
-        return ""
-    soup = BeautifulSoup(raw_html, "html.parser")
-    text = soup.get_text(" ", strip=True)
-    return re.sub(r"\s+", " ", html.unescape(text)).strip()
-
-
-def fetch_freelancer_jobs() -> list:
-    """Fetch active projects from Freelancer.com public REST API (No Auth required)."""
-    print("[FETCH] Querying Freelancer.com public REST API...")
-    endpoint = "https://www.freelancer.com/api/projects/0.1/projects/active/"
-    queries = ["python automation", "excel vba", "power bi", "web scraping"]
-    headers = {"User-Agent": "Mozilla/5.0 (compatible; AIFreelanceSniper/2.0)"}
-    jobs_by_id = {}
-    now_ts = time.time()
-
-    for q in queries:
-        if not is_time_budget_ok(40.0):
-            break
-        try:
-            params = {
-                "query": q,
-                "limit": 12,
-                "compact": "false",
-                "full_description": "true",
-                "job_details": "true",
-                "user_details": "true",
-                "sort_field": "time_updated",
-            }
-            resp = requests.get(endpoint, params=params, headers=headers, timeout=18)
-            resp.raise_for_status()
-            result = resp.json().get("result", {}) or {}
-            projects = result.get("projects", []) or []
-            users = result.get("users", {}) or {}
-
-            for proj in projects:
-                pid = proj.get("id")
-                if not pid:
-                    continue
-                jid = f"fl_{pid}"
-                if jid in jobs_by_id:
-                    continue
-
-                title = (proj.get("title") or "").strip()
-                desc = (proj.get("description") or proj.get("preview_description") or "").strip()
-                seo_url = (proj.get("seo_url") or "").strip()
-                url = (
-                    f"https://www.freelancer.com/projects/{seo_url}"
-                    if seo_url
-                    else f"https://www.freelancer.com/projects/{pid}"
-                )
-
-                budget = proj.get("budget") or {}
-                b_min = budget.get("minimum")
-                b_max = budget.get("maximum")
-                currency = (proj.get("currency") or {}).get("code", "USD")
-                proj_type = (proj.get("type") or "fixed").lower()
-                is_hourly = proj_type == "hourly"
-                unit = "/hr" if is_hourly else ""
-
-                if b_min is not None and b_max is not None:
-                    budget_display = f"{b_min}-{b_max} {currency}{unit}"
-                    budget_usd = float(b_max) if currency == "USD" else None
-                elif b_min is not None:
-                    budget_display = f"{b_min}+ {currency}{unit}"
-                    budget_usd = float(b_min) if currency == "USD" else None
-                else:
-                    budget_display = "غير محددة"
-                    budget_usd = None
-
-                submitted = proj.get("time_submitted") or proj.get("submitdate")
-                age_minutes = round((now_ts - float(submitted)) / 60.0, 1) if submitted else None
-                bid_count = (proj.get("bid_stats") or {}).get("bid_count")
-                bid_count = int(bid_count) if bid_count is not None else 0
-
-                owner_id = str(proj.get("owner_id", ""))
-                owner = users.get(owner_id, {}) if isinstance(users, dict) else {}
-                payment_verified = (owner.get("status") or {}).get("payment_verified")
-
-                skills = [s.get("name", "") for s in (proj.get("jobs") or []) if isinstance(s, dict)]
-                skills_line = ", ".join([s for s in skills if s])
-                full_desc = f"Skills: {skills_line}\n{desc}" if skills_line else desc
-
-                jobs_by_id[jid] = {
-                    "id": jid,
-                    "source": "Freelancer.com",
-                    "title": title,
-                    "url": url,
-                    "description": full_desc[:2400],
-                    "budget_display": budget_display,
-                    "budget_usd": budget_usd,
-                    "is_hourly": is_hourly,
-                    "bid_count": bid_count,
-                    "age_minutes": age_minutes,
-                    "payment_verified": payment_verified,
-                    "lang": "en",
-                }
-        except Exception as exc:
-            print(f"[FETCH] Freelancer query '{q}' warning: {exc}")
-
-    jobs = list(jobs_by_id.values())
-    print(f"[FETCH] Freelancer.com collected {len(jobs)} unique active projects.")
-    return jobs
-
-
 def fetch_mostaql_jobs() -> list:
-    """Scrape Mostaql development & data-science categories via curl_cffi with Cloudflare skip."""
-    print("[FETCH] Scraping Mostaql (مستقل) development & data-science listings...")
+    """Tier 1: Scrape Mostaql across development, data-science, business, engineering."""
+    print("[TIER 1] Fetching Mostaql (مستقل) across 4 categories...")
     urls = [
-        "https://mostaql.com/projects?category=development&sort=latest",
-        "https://mostaql.com/projects?category=data-science&sort=latest",
+        "https://mostaql.com/projects?category=development",
+        "https://mostaql.com/projects?category=data-science",
+        "https://mostaql.com/projects?category=business",
+        "https://mostaql.com/projects?category=engineering-architecture",
     ]
-    jobs_by_id = {}
+    found = {}
 
-    for page_url in urls:
-        if not is_time_budget_ok(40.0):
+    for url in urls:
+        if not has_time_budget(45.0):
             break
         try:
             resp = cffi_requests.get(
-                page_url,
-                impersonate="chrome120",
-                headers={"Accept-Language": "ar,en;q=0.9"},
-                timeout=20,
+                url,
+                impersonate="chrome",
+                headers={"Accept-Language": "ar,en;q=0.8"},
+                timeout=16,
             )
             body_low = resp.text.lower()
             if resp.status_code != 200 or "just a moment" in body_low or "cf-browser-verification" in body_low:
-                print(f"[FETCH] Mostaql blocked by Cloudflare (HTTP {resp.status_code}); skipping gracefully.")
+                print(f"[TIER 1] Mostaql Cloudflare/HTTP {resp.status_code} on {url}; skipping gracefully.")
                 continue
 
             soup = BeautifulSoup(resp.text, "html.parser")
             rows = soup.select("tr.project-row") or soup.select(".project-row, article")
 
-            for row in rows[:20]:
+            for row in rows[:15]:
                 anchor = row.select_one("h2 a[href*='/project/'], a[href*='/project/']")
                 if not anchor:
                     continue
@@ -453,65 +348,177 @@ def fetch_mostaql_jobs() -> list:
                 if not title or not href:
                     continue
 
-                match_id = re.search(r"/project/(\d+)", href)
-                jid = f"mq_{match_id.group(1)}" if match_id else f"mq_{hashlib.md5(href.encode()).hexdigest()[:10]}"
-                if jid in jobs_by_id:
+                id_match = re.search(r"/project/(\d+)", href)
+                jid = f"mq_{id_match.group(1)}" if id_match else f"mq_{short_hash(href)}"
+                if jid in found:
                     continue
 
-                brief_el = row.select_one("p.project__brief, .project__brief, p")
-                desc = brief_el.get_text(" ", strip=True) if brief_el else title
+                brief = row.select_one("p.project__brief, .project__brief, p")
+                desc = brief.get_text(" ", strip=True) if brief else title
 
                 budget_el = row.select_one("[data-type='budget'], .budget, span[dir='ltr']")
-                budget_text = budget_el.get_text(" ", strip=True) if budget_el else "غير محددة (مستقل)"
+                budget = budget_el.get_text(" ", strip=True) if budget_el else "غير محددة (مستقل)"
 
-                budget_usd = None
-                nums = re.findall(r"\d+(?:,\d+)?", budget_text)
-                if nums:
-                    try:
-                        budget_usd = float(nums[-1].replace(",", ""))
-                    except ValueError:
-                        budget_usd = None
-
-                jobs_by_id[jid] = {
+                found[jid] = {
                     "id": jid,
-                    "source": "مستقل (Mostaql)",
+                    "platform": "مستقل (Mostaql)",
+                    "priority_tier": 1,
                     "title": title,
                     "url": href,
-                    "description": desc[:2400],
-                    "budget_display": budget_text,
-                    "budget_usd": budget_usd,
-                    "is_hourly": False,
-                    "bid_count": None,
-                    "age_minutes": None,
-                    "payment_verified": None,
+                    "description": desc[:2200],
+                    "budget": budget,
                     "lang": "ar",
                 }
         except Exception as exc:
-            print(f"[FETCH] Mostaql skipped gracefully ({page_url}): {exc}")
+            print(f"[TIER 1] Mostaql error on {url}: {exc}")
 
-    jobs = list(jobs_by_id.values())
-    print(f"[FETCH] Mostaql collected {len(jobs)} projects.")
+    jobs = list(found.values())
+    print(f"[TIER 1] Mostaql collected {len(jobs)} unique projects.")
+    return jobs
+
+
+def fetch_khamsat_requests() -> list:
+    """Tier 1: Scrape latest buyer requests from Khamsat community requests."""
+    print("[TIER 1] Fetching Khamsat Requests (طلبات خمسات)...")
+    url = "https://khamsat.com/community/requests"
+    found = {}
+    try:
+        resp = cffi_requests.get(
+            url,
+            impersonate="chrome",
+            headers={"Accept-Language": "ar,en;q=0.8"},
+            timeout=16,
+        )
+        body_low = resp.text.lower()
+        if resp.status_code != 200 or "just a moment" in body_low or "cf-browser-verification" in body_low:
+            print(f"[TIER 1] Khamsat blocked/HTTP {resp.status_code}; skipping gracefully.")
+            return []
+
+        soup = BeautifulSoup(resp.text, "html.parser")
+        rows = soup.select("tr.forum_post, .forum_post, tbody tr, article")
+
+        for row in rows[:25]:
+            anchor = row.select_one("h3 a[href*='/community/requests/'], a[href*='/community/requests/']")
+            if not anchor:
+                continue
+            href = (anchor.get("href") or "").strip()
+            if href.startswith("/"):
+                href = "https://khamsat.com" + href
+            title = anchor.get_text(" ", strip=True)
+            if not title or not href:
+                continue
+
+            id_match = re.search(r"/requests/(\d+)", href)
+            jid = f"kh_{id_match.group(1)}" if id_match else f"kh_{short_hash(href)}"
+            if jid in found:
+                continue
+
+            snippet_el = row.select_one("p, .details, .post_content")
+            snippet = snippet_el.get_text(" ", strip=True) if snippet_el else title
+
+            found[jid] = {
+                "id": jid,
+                "platform": "خمسات (Khamsat Requests)",
+                "priority_tier": 1,
+                "title": title,
+                "url": href,
+                "description": snippet[:2200],
+                "budget": "طلب مشتري (خمسات)",
+                "lang": "ar",
+            }
+    except Exception as exc:
+        print(f"[TIER 1] Khamsat error: {exc}")
+
+    jobs = list(found.values())
+    print(f"[TIER 1] Khamsat collected {len(jobs)} buyer requests.")
+    return jobs
+
+
+def fetch_nafezly_jobs() -> list:
+    """Tier 1: Scrape latest open projects from Nafezly."""
+    print("[TIER 1] Fetching Nafezly (نفّذلي) open projects...")
+    url = "https://nafezly.com/projects"
+    found = {}
+    try:
+        resp = cffi_requests.get(
+            url,
+            impersonate="chrome",
+            headers={"Accept-Language": "ar,en;q=0.8"},
+            timeout=16,
+        )
+        body_low = resp.text.lower()
+        if resp.status_code != 200 or "just a moment" in body_low or "cf-browser-verification" in body_low:
+            print(f"[TIER 1] Nafezly blocked/HTTP {resp.status_code}; skipping gracefully.")
+            return []
+
+        soup = BeautifulSoup(resp.text, "html.parser")
+        cards = soup.select(".project-box, .project-card, article, div[class*='project']")
+        if not cards:
+            cards = soup.select("a[href*='/project/']")
+
+        for card in cards[:30]:
+            anchor = card if card.name == "a" else card.select_one("a[href*='/project/']")
+            if not anchor:
+                continue
+            href = (anchor.get("href") or "").strip()
+            if not href or "/projects" in href and "/project/" not in href:
+                continue
+            if href.startswith("/"):
+                href = "https://nafezly.com" + href
+            title = anchor.get_text(" ", strip=True)
+            if not title or len(title) < 6:
+                continue
+
+            id_match = re.search(r"/project/(\d+)", href)
+            jid = f"nz_{id_match.group(1)}" if id_match else f"nz_{short_hash(href)}"
+            if jid in found:
+                continue
+
+            card_text = card.get_text(" ", strip=True)
+            budget_match = re.search(r"(\$\s?\d[\d,]*(?:\s?-\s?\$?\d[\d,]*)?|\d[\d,]*\s?(?:دولار|ريال|\$))", card_text)
+            budget = budget_match.group(1) if budget_match else "غير محددة (نفّذلي)"
+
+            desc_el = card.select_one("p, .description, .project-description") if card.name != "a" else None
+            desc = desc_el.get_text(" ", strip=True) if desc_el else card_text
+
+            found[jid] = {
+                "id": jid,
+                "platform": "نفّذلي (Nafezly)",
+                "priority_tier": 1,
+                "title": title[:200],
+                "url": href,
+                "description": desc[:2200],
+                "budget": budget,
+                "lang": "ar",
+            }
+    except Exception as exc:
+        print(f"[TIER 1] Nafezly error: {exc}")
+
+    jobs = list(found.values())
+    print(f"[TIER 1] Nafezly collected {len(jobs)} open projects.")
     return jobs
 
 
 def fetch_reddit_jobs() -> list:
-    """Fetch [Hiring] posts from r/forhire, r/slavelabour, and r/excel via RSS."""
-    print("[FETCH] Polling Reddit RSS feeds (r/forhire, r/slavelabour, r/excel)...")
+    """Tier 2: Poll 5 Reddit RSS feeds for direct client hiring/task posts."""
+    print("[TIER 2] Fetching Reddit RSS (5 subreddits)...")
     feeds = [
         ("r/forhire", "https://www.reddit.com/r/forhire/new.rss?limit=20", True),
+        ("r/hiring", "https://www.reddit.com/r/hiring/new.rss?limit=20", True),
+        ("r/freelance_forhire", "https://www.reddit.com/r/freelance_forhire/new.rss?limit=20", True),
         ("r/slavelabour", "https://www.reddit.com/r/slavelabour/new.rss?limit=20", True),
         ("r/excel", "https://www.reddit.com/r/excel/new.rss?limit=15", False),
     ]
-    headers = {"User-Agent": "python:ai-freelance-sniper:v2.0 (RSS monitor by freelance-sniper)"}
-    jobs_by_id = {}
+    headers = {"User-Agent": "python:ai-freelance-sniper-v3:1.0 (automated RSS monitor)"}
+    found = {}
 
-    for sub, feed_url, require_hiring_tag in feeds:
-        if not is_time_budget_ok(40.0):
+    for sub, feed_url, require_tag in feeds:
+        if not has_time_budget(40.0):
             break
         try:
-            resp = requests.get(feed_url, headers=headers, timeout=16)
+            resp = requests.get(feed_url, headers=headers, timeout=15)
             if resp.status_code != 200:
-                print(f"[FETCH] Reddit {sub} returned HTTP {resp.status_code}; skipping.")
+                print(f"[TIER 2] Reddit {sub} HTTP {resp.status_code}; skipping.")
                 continue
             parsed = feedparser.parse(resp.content)
             for entry in parsed.entries[:20]:
@@ -519,121 +526,229 @@ def fetch_reddit_jobs() -> list:
                 low_title = title.lower()
                 if "[for hire]" in low_title or "[offer]" in low_title:
                     continue
-                if require_hiring_tag and not ("[hiring]" in low_title or "[task]" in low_title):
-                    continue
-                if not require_hiring_tag and not any(k in low_title for k in ("[hiring]", "paid", "budget", "hire", "freelance")):
+                if require_tag and not any(t in low_title for t in ("[hiring]", "[task]", "hiring")):
                     continue
 
                 link = (entry.get("link") or "").strip()
-                raw_id = entry.get("id") or link
-                jid = f"rd_{hashlib.md5(raw_id.encode()).hexdigest()[:12]}"
-                if jid in jobs_by_id:
+                raw_id = entry.get("id") or link or title
+                jid = f"rd_{short_hash(raw_id)}"
+                if jid in found:
                     continue
 
-                summary = clean_html(entry.get("summary") or "")
-                combined = f"{title} {summary}"
-                money = re.search(
+                summary = clean_html_text(entry.get("summary") or "")
+                budget_match = re.search(
                     r"(\$\s?\d[\d,]*(?:\s?[-–]\s?\$?\d[\d,]*)?(?:\s?/hr|\s?/hour)?)",
-                    combined,
+                    f"{title} {summary}",
                     re.IGNORECASE,
                 )
-                budget_display = money.group(1) if money else "غير محددة (Reddit)"
-                is_hourly = "/hr" in budget_display.lower() or "/hour" in budget_display.lower()
+                budget = budget_match.group(1) if budget_match else "مذكورة بالمنشور"
 
-                budget_usd = None
-                if money:
-                    digits = re.findall(r"\d[\d,]*", money.group(1))
-                    if digits:
-                        try:
-                            budget_usd = float(digits[-1].replace(",", ""))
-                        except ValueError:
-                            budget_usd = None
-
-                age_minutes = None
-                published_parsed = entry.get("published_parsed") or entry.get("updated_parsed")
-                if published_parsed:
-                    pub_ts = datetime(*published_parsed[:6], tzinfo=timezone.utc).timestamp()
-                    age_minutes = round((time.time() - pub_ts) / 60.0, 1)
-
-                jobs_by_id[jid] = {
+                found[jid] = {
                     "id": jid,
-                    "source": f"Reddit ({sub})",
+                    "platform": f"Reddit ({sub})",
+                    "priority_tier": 2,
                     "title": title,
                     "url": link,
-                    "description": (summary or title)[:2400],
-                    "budget_display": budget_display,
-                    "budget_usd": budget_usd,
-                    "is_hourly": is_hourly,
-                    "bid_count": None,
-                    "age_minutes": age_minutes,
-                    "payment_verified": None,
+                    "description": (summary or title)[:2200],
+                    "budget": budget,
                     "lang": "en",
                 }
         except Exception as exc:
-            print(f"[FETCH] Reddit {sub} warning: {exc}")
+            print(f"[TIER 2] Reddit {sub} warning: {exc}")
 
-    jobs = list(jobs_by_id.values())
-    print(f"[FETCH] Reddit collected {len(jobs)} candidate hiring posts.")
+    jobs = list(found.values())
+    print(f"[TIER 2] Reddit collected {len(jobs)} direct posts.")
+    return jobs
+
+
+def fetch_hn_jobs() -> list:
+    """Tier 2: Poll Hacker News Freelance / Contract RSS."""
+    print("[TIER 2] Fetching Hacker News Freelance RSS...")
+    url = "https://hnrss.org/whoishiring/jobs?q=freelance+OR+contract+OR+python+OR+automation"
+    headers = {"User-Agent": "python:ai-freelance-sniper-v3:1.0"}
+    found = {}
+    try:
+        resp = requests.get(url, headers=headers, timeout=15)
+        if resp.status_code != 200:
+            print(f"[TIER 2] HN RSS HTTP {resp.status_code}; skipping.")
+            return []
+        parsed = feedparser.parse(resp.content)
+        for entry in parsed.entries[:20]:
+            title = (entry.get("title") or "").strip()
+            link = (entry.get("link") or "").strip()
+            raw_id = entry.get("id") or link or title
+            jid = f"hn_{short_hash(raw_id)}"
+            if jid in found:
+                continue
+            summary = clean_html_text(entry.get("summary") or "")
+            found[jid] = {
+                "id": jid,
+                "platform": "Hacker News (Who's Hiring)",
+                "priority_tier": 2,
+                "title": title or summary[:110],
+                "url": link,
+                "description": (summary or title)[:2200],
+                "budget": "عقد / حر (HN)",
+                "lang": "en",
+            }
+    except Exception as exc:
+        print(f"[TIER 2] HN RSS warning: {exc}")
+
+    jobs = list(found.values())
+    print(f"[TIER 2] Hacker News collected {len(jobs)} items.")
+    return jobs
+
+
+def fetch_remoteok_jobs() -> list:
+    """Tier 3: Fetch RemoteOK JSON API and pre-filter locally for automation/data/contract."""
+    print("[TIER 3] Fetching RemoteOK API...")
+    url = "https://remoteok.com/api"
+    headers = {"User-Agent": "python:ai-freelance-sniper-v3:1.0 (RemoteOK monitor)"}
+    found = {}
+    try:
+        resp = requests.get(url, headers=headers, timeout=15)
+        if resp.status_code != 200:
+            print(f"[TIER 3] RemoteOK HTTP {resp.status_code}; skipping.")
+            return []
+        items = resp.json()
+        if not isinstance(items, list) or len(items) <= 1:
+            return []
+
+        for item in items[1:45]:
+            if not isinstance(item, dict):
+                continue
+            rid = item.get("id") or item.get("slug")
+            if not rid:
+                continue
+            title = (item.get("position") or "").strip()
+            company = (item.get("company") or "").strip()
+            tags = " ".join(str(t) for t in (item.get("tags") or []))
+            desc = clean_html_text(item.get("description") or "")
+            blob = f"{title} {tags} {desc}".lower()
+
+            if not any(k in blob for k in REMOTE_CONTRACT_KEYWORDS):
+                continue
+
+            jid = f"rok_{rid}"
+            link = (item.get("url") or item.get("apply_url") or f"https://remoteok.com/remote-jobs/{rid}").strip()
+            sal_min = item.get("salary_min")
+            sal_max = item.get("salary_max")
+            if sal_min and sal_max:
+                budget = f"${sal_min:,}-${sal_max:,}"
+            elif sal_min:
+                budget = f"${sal_min:,}+"
+            else:
+                budget = "عن بُعد (RemoteOK)"
+
+            found[jid] = {
+                "id": jid,
+                "platform": "RemoteOK",
+                "priority_tier": 3,
+                "title": f"{title} — {company}" if company else title,
+                "url": link,
+                "description": f"Tags: {tags}\n{desc}"[:2200],
+                "budget": budget,
+                "lang": "en",
+            }
+    except Exception as exc:
+        print(f"[TIER 3] RemoteOK warning: {exc}")
+
+    jobs = list(found.values())
+    print(f"[TIER 3] RemoteOK collected {len(jobs)} matching listings.")
+    return jobs
+
+
+def fetch_wwr_jobs() -> list:
+    """Tier 3: Fetch We Work Remotely Programming & Data RSS feeds."""
+    print("[TIER 3] Fetching We Work Remotely RSS (Programming & Data)...")
+    feeds = [
+        ("WWR Programming", "https://weworkremotely.com/categories/remote-programming-jobs.rss"),
+        ("WWR Data", "https://weworkremotely.com/categories/remote-data-jobs.rss"),
+    ]
+    headers = {"User-Agent": "python:ai-freelance-sniper-v3:1.0"}
+    found = {}
+
+    for label, feed_url in feeds:
+        if not has_time_budget(40.0):
+            break
+        try:
+            resp = requests.get(feed_url, headers=headers, timeout=15)
+            if resp.status_code != 200:
+                print(f"[TIER 3] {label} HTTP {resp.status_code}; skipping.")
+                continue
+            parsed = feedparser.parse(resp.content)
+            for entry in parsed.entries[:20]:
+                title = (entry.get("title") or "").strip()
+                summary = clean_html_text(entry.get("summary") or "")
+                blob = f"{title} {summary}".lower()
+                if not any(k in blob for k in REMOTE_CONTRACT_KEYWORDS):
+                    continue
+
+                link = (entry.get("link") or "").strip()
+                raw_id = entry.get("id") or link or title
+                jid = f"wwr_{short_hash(raw_id)}"
+                if jid in found:
+                    continue
+
+                found[jid] = {
+                    "id": jid,
+                    "platform": f"We Work Remotely ({label})",
+                    "priority_tier": 3,
+                    "title": title,
+                    "url": link,
+                    "description": (summary or title)[:2200],
+                    "budget": "عن بُعد (WWR)",
+                    "lang": "en",
+                }
+        except Exception as exc:
+            print(f"[TIER 3] {label} warning: {exc}")
+
+    jobs = list(found.values())
+    print(f"[TIER 3] We Work Remotely collected {len(jobs)} matching listings.")
     return jobs
 
 
 # ==============================================================================
-# 6. Zero-Cost Local Pre-Filter
+# 7. Zero-Cost Local Pre-Filter & Priority Sorting
 # ==============================================================================
-def prefilter_jobs(all_jobs: list, seen_set: set) -> tuple:
-    """Filter jobs locally at $0 API cost before touching Gemini."""
+def prefilter_jobs(jobs: list, seen_set: set) -> tuple:
     candidates = []
     rejected_ids = []
 
-    for job in all_jobs:
+    for job in jobs:
         jid = job["id"]
         if not TEST_MODE and jid in seen_set:
             continue
 
         blob = f"{job['title']} {job['description']}".lower()
 
-        if any(junk in blob for junk in JUNK_KEYWORDS):
+        if any(bad in blob for bad in EXCLUDE_KEYWORDS):
             rejected_ids.append(jid)
             continue
 
-        has_niche = any(kw in blob for kw in NICHE_KEYWORDS)
-        has_strong_niche = any(kw in blob for kw in STRONG_NICHE_KEYWORDS)
-        if not has_niche:
+        hits = sum(1 for kw in STRONG_NICHE_KEYWORDS if kw in blob)
+        if hits < 1:
             rejected_ids.append(jid)
             continue
 
-        if not TEST_MODE:
-            if job["age_minutes"] is not None and job["age_minutes"] > MAX_JOB_AGE_MINUTES:
-                rejected_ids.append(jid)
-                continue
-            if job["bid_count"] is not None and job["bid_count"] > MAX_BIDS:
-                rejected_ids.append(jid)
-                continue
-            if job["source"] == "Freelancer.com" and job["payment_verified"] is False:
-                rejected_ids.append(jid)
-                continue
+        enriched = dict(job)
+        enriched["keyword_hits"] = hits
+        candidates.append(enriched)
 
-            if job["budget_usd"] is not None:
-                min_needed = MIN_HOURLY_USD if job["is_hourly"] else MIN_BUDGET_USD
-                if job["budget_usd"] < min_needed:
-                    rejected_ids.append(jid)
-                    continue
-            else:
-                # Allow unknown budget on Reddit/Mostaql only if strong niche keyword matched
-                if job["source"] == "Freelancer.com" or not has_strong_niche:
-                    rejected_ids.append(jid)
-                    continue
-
-        candidates.append(job)
+    # Sort strictly by (priority_tier ascending, STRONG_NICHE_KEYWORDS hits descending)
+    candidates.sort(key=lambda j: (j["priority_tier"], -j["keyword_hits"]))
 
     if TEST_MODE:
         selected = candidates[:3]
         if len(selected) < 3:
-            picked_ids = {j["id"] for j in selected}
-            for job in all_jobs:
-                if job["id"] not in picked_ids:
-                    selected.append(job)
-                    picked_ids.add(job["id"])
+            picked = {j["id"] for j in selected}
+            fallback_pool = sorted(jobs, key=lambda j: j["priority_tier"])
+            for j in fallback_pool:
+                if j["id"] not in picked:
+                    copy_j = dict(j)
+                    copy_j["keyword_hits"] = 0
+                    selected.append(copy_j)
+                    picked.add(j["id"])
                 if len(selected) >= 3:
                     break
         return selected, []
@@ -642,54 +757,53 @@ def prefilter_jobs(all_jobs: list, seen_set: set) -> tuple:
 
 
 # ==============================================================================
-# 7. Two-Stage AI Funnel (Batch Scoring -> Proposal & Action Plan)
+# 8. Two-Stage AI Funnel (100% AI-Solvable Scoring -> Proposal + Solver Prompt)
 # ==============================================================================
-def batch_score_jobs(client: genai.Client, models_map: dict, jobs: list) -> dict:
-    """Stage 1: Evaluate up to 10 jobs in ONE structured JSON request (LIGHT_PRIORITY)."""
+def batch_score_jobs(client: genai.Client, light_models: list, candidates: list) -> dict:
     compact = [
         {
             "id": j["id"],
-            "source": j["source"],
+            "priority_tier": j["priority_tier"],
+            "platform": j["platform"],
             "title": j["title"],
-            "budget": j["budget_display"],
-            "description": j["description"][:1200],
+            "budget": j["budget"],
+            "description": j["description"][:1100],
         }
-        for j in jobs
+        for j in candidates
     ]
 
-    prompt = f"""You are a sharp freelance opportunity screener evaluating projects for:
-{FREELANCER_PROFILE}
+    prompt = f"""You are evaluating freelance jobs for a "100% AI-Solvable Delivery" workflow where Gemini writes the COMPLETE deliverable in a single session and the user reviews and delivers it.
 
-Score each job from 1 to 10:
-- 9-10: Ideal niche match (Excel VBA, Power BI, Python Automation, Web Scraping, Data Cleaning), clear scope, realistic budget, fast AI-assisted delivery.
-- 7-8: Strong practical fit worth applying immediately.
-- 1-6: Poor fit, vague spam, unrealistic mega-project for tiny budget, or outside core niches.
+Strict Scoring Rubric (1 to 10):
+- 9 to 10: Clear, self-contained digital deliverables Gemini can write completely right now (Python automation scripts, Web Scraping scripts, Excel VBA macros, Excel formulas/data cleaning, Power BI DAX/SQL queries, API/JSON pipelines). Give an extra priority boost to priority_tier 1 (Arabic/Gulf) and priority_tier 2 (direct clients).
+- 7 to 8: Clear technical or data task quickly completable with Gemini + minor adjustments.
+- 1 to 6 (AUTO-REJECT): Requires live human consulting/calls, on-site presence, paid third-party subscriptions, subjective creative branding, or massive multi-week enterprise systems.
 
-Return ONLY a valid JSON array (no markdown outside JSON):
+Return ONLY a valid JSON array (no extra text):
 [
   {{
-    "id": "exact input id",
-    "score": 8,
+    "id": "exact job id",
+    "score": 9,
     "language": "ar or en matching the job post",
-    "reason": "1 concise Arabic sentence justifying the score"
+    "reason": "1 concise Arabic sentence explaining why Gemini can (or cannot) solve it 100% in one session"
   }}
 ]
 
 Jobs:
 {json.dumps(compact, ensure_ascii=False)}
 """
-    result, used_model = call_gemini_json(client, models_map, "light", prompt)
+    parsed, used_model = call_gemini_json(client, light_models, "LIGHT", prompt)
     scores = {}
-    if isinstance(result, list):
-        for item in result:
+    if isinstance(parsed, list):
+        for item in parsed:
             if not isinstance(item, dict) or not item.get("id"):
                 continue
             try:
-                val = int(item.get("score", 0))
+                sc = int(item.get("score", 0))
             except (TypeError, ValueError):
-                val = 0
+                sc = 0
             scores[str(item["id"])] = {
-                "score": max(1, min(10, val)),
+                "score": max(1, min(10, sc)),
                 "language": str(item.get("language", "en")).lower(),
                 "reason": str(item.get("reason", "تقييم تلقائي")).strip(),
                 "model": used_model or "unknown",
@@ -697,76 +811,82 @@ Jobs:
     return scores
 
 
-def generate_proposal_and_plan(client: genai.Client, models_map: dict, job: dict, score_info: dict):
-    """Stage 2: Write human solution-first proposal + quick action plan (HEAVY_PRIORITY)."""
+def generate_proposal_and_plan(client: genai.Client, heavy_models: list, job: dict, score_info: dict):
     lang = score_info.get("language") or job.get("lang") or "en"
     lang_rule = (
-        "Write `proposal` in crisp, natural, practical Arabic (NO clichés like 'تحية طيبة وبعد' or 'أتمنى أن تكون بخير')."
+        "Write `proposal` in crisp, natural, practical business Arabic (NO stiff openings like 'تحية طيبة وبعد' or 'أتمنى أن تكون بخير')."
         if lang.startswith("ar")
-        else "Write `proposal` in crisp, natural business English (ZERO robotic openers like 'I hope this finds you well' or 'Dear Sir/Madam')."
+        else "Write `proposal` in sharp, direct business English (ZERO robotic clichés like 'I hope this finds you well' or 'Dear client')."
     )
 
-    prompt = f"""You are writing a high-converting freelance proposal and a quick technical action plan for:
-{FREELANCER_PROFILE}
+    prompt = f"""You are preparing two ready-to-use assets for a "100% AI-Solvable Delivery" freelancer (Industrial Engineer specializing in Python Automation, Web Scraping, Excel VBA/Formulas, Power BI DAX/SQL, and Data Cleaning):
 
-Project:
-- Source: {job['source']}
+Job:
+- Tier: {TIER_BADGES.get(job['priority_tier'], '')}
+- Platform: {job['platform']}
 - Title: {job['title']}
-- Budget: {job['budget_display']}
+- Budget: {job['budget']}
 - Description:
 {job['description']}
 
-Requirements for `proposal`:
+Asset 1 (`proposal`):
 - {lang_rule}
-- Short, human, direct (4 to 6 sentences, under 125 words).
-- Start sentence 1 directly inside the client's exact technical bottleneck.
-- Briefly outline the exact implementation approach (Excel VBA logic, Power BI DAX/Power Query, Python script, or scraping pipeline) and fast turnaround.
-- End with 1 smart clarifying question that invites a quick reply.
+- Ultra-human, direct diagnostic message (4 to 6 short sentences, under 125 words).
+- Jump straight into solving the client's exact technical requirement in sentence 1.
+- Mention exact concrete technical approach (Python/VBA/DAX/SQL/Scraping) and fast turnaround.
+- End with 1 short, smart clarifying question to invite a reply.
 
-Requirements for `action_plan`:
-- Always write `action_plan` in clear Arabic with English technical terms.
-- 4 to 6 concrete, immediately usable technical steps (libraries, data schema, edge cases, and a quick-win sample/deliverable).
+Asset 2 (`gemini_solver_prompt`):
+- Write this ALWAYS in precise technical English.
+- This is a COMPLETE, self-contained engineering prompt the user will copy-paste directly into a fresh Gemini chat the moment the client accepts.
+- It must instruct Gemini to produce the 100% finished, runnable deliverable with ZERO placeholders (complete Python script, full VBA module, exact Excel formulas, DAX/SQL queries, setup/usage instructions, and error handling).
+- Explicitly include instructions on how Gemini should ingest and adapt to any client sample file, CSV/Excel schema, URL, or credentials placeholder when the user attaches it.
+
+Asset 3 (`estimated_delivery`):
+- Very short delivery time estimate (e.g. "1-2 hours" or "2-4 hours").
 
 Return ONLY valid JSON:
 {{
   "proposal": "...",
-  "action_plan": "..."
+  "gemini_solver_prompt": "...",
+  "estimated_delivery": "1-2 hours"
 }}
 """
-    result, used_model = call_gemini_json(client, models_map, "heavy", prompt)
-    if isinstance(result, dict) and result.get("proposal"):
+    parsed, used_model = call_gemini_json(client, heavy_models, "HEAVY", prompt)
+    if isinstance(parsed, dict) and parsed.get("proposal") and parsed.get("gemini_solver_prompt"):
         return {
-            "proposal": str(result.get("proposal", "")).strip(),
-            "action_plan": str(result.get("action_plan", "")).strip(),
+            "proposal": str(parsed["proposal"]).strip(),
+            "gemini_solver_prompt": str(parsed["gemini_solver_prompt"]).strip(),
+            "estimated_delivery": str(parsed.get("estimated_delivery", "1-3 hours")).strip(),
             "model": used_model or "unknown",
         }
     return None
 
 
 # ==============================================================================
-# 8. Discord Webhook Sender with Smart Chunking (Respecting All Discord Limits)
+# 9. Discord Embed Delivery with Automatic Safe Chunking
 # ==============================================================================
-def split_text_chunks(text: str, max_len: int = 1850) -> list:
-    if len(text) <= max_len:
+def chunk_string(text: str, limit: int = 1850) -> list:
+    if len(text) <= limit:
         return [text]
     chunks = []
-    rest = text
-    while len(rest) > max_len:
-        cut = rest.rfind("\n", 0, max_len)
-        if cut < max_len // 2:
-            cut = rest.rfind(" ", 0, max_len)
-        if cut < max_len // 2:
-            cut = max_len
-        chunks.append(rest[:cut].rstrip())
-        rest = rest[cut:].lstrip()
-    if rest:
-        chunks.append(rest)
+    remaining = text
+    while len(remaining) > limit:
+        cut = remaining.rfind("\n", 0, limit)
+        if cut < limit // 2:
+            cut = remaining.rfind(" ", 0, limit)
+        if cut < limit // 2:
+            cut = limit
+        chunks.append(remaining[:cut].rstrip())
+        remaining = remaining[cut:].lstrip()
+    if remaining:
+        chunks.append(remaining)
     return chunks
 
 
-def post_to_discord(webhook_url: str, payload: dict) -> bool:
+def post_discord(webhook_url: str, payload: dict) -> bool:
     if not webhook_url:
-        print("[DISCORD] No webhook URL configured.")
+        print("[DISCORD] Webhook URL missing.")
         return False
     for attempt in range(2):
         try:
@@ -783,66 +903,63 @@ def post_to_discord(webhook_url: str, payload: dict) -> bool:
                 print(f"[DISCORD] Rate limited (429); sleeping {wait_s:.1f}s...")
                 time.sleep(wait_s)
                 continue
-            print(f"[DISCORD] Delivery failed HTTP {resp.status_code}: {resp.text[:250]}")
+            print(f"[DISCORD] HTTP {resp.status_code}: {resp.text[:250]}")
             return False
         except Exception as exc:
-            print(f"[DISCORD] Network error (attempt {attempt + 1}): {exc}")
+            print(f"[DISCORD] Request error (attempt {attempt + 1}): {exc}")
             time.sleep(1.5)
     return False
 
 
-def send_discord_alert(job: dict, score_info: dict, generated: dict) -> bool:
+def send_discord_alert(job: dict, score_info: dict, content_pack: dict) -> bool:
     score = score_info["score"]
-    is_gold = (score >= GOLD_SCORE_THRESHOLD) and (not TEST_MODE)
+    is_gold = score >= GOLD_SCORE_THRESHOLD
+    webhook = DISCORD_WEBHOOK_GOLD if is_gold else DISCORD_WEBHOOK_NORMAL
+    color = 0xF59E0B if is_gold else 0x10B981
+    tier_badge = TIER_BADGES.get(job["priority_tier"], "🎯 فرصة")
+    tier_icon = tier_badge.split()[0]
 
-    if is_gold:
-        target_webhook = DISCORD_WEBHOOK_GOLD or DISCORD_WEBHOOK_NORMAL
-        color = 0xF59E0B
-        tier_badge = "🔥 فرصة ذهبية"
-    else:
-        target_webhook = DISCORD_WEBHOOK_NORMAL or DISCORD_WEBHOOK_GOLD
-        color = 0x10B981
-        tier_badge = "🧪 [TEST] معاينة" if TEST_MODE else "✅ فرصة جيدة"
-
-    title = f"{tier_badge} ({score}/10) — {job['title']}"[:250]
-
-    meta_parts = []
-    if job.get("bid_count") is not None:
-        meta_parts.append(f"العروض: {job['bid_count']}")
-    if job.get("age_minutes") is not None:
-        meta_parts.append(f"منذ: {int(job['age_minutes'])} د")
-    meta_value = " | ".join(meta_parts) if meta_parts else "مباشر"
+    prefix = "🧪 [TEST] " if TEST_MODE else ""
+    title = f"{prefix}{tier_icon} ({score}/10) — {job['title']}"[:250]
 
     fields = [
-        {"name": "المصدر", "value": str(job["source"])[:1024], "inline": True},
-        {"name": "الميزانية", "value": str(job["budget_display"])[:1024], "inline": True},
-        {"name": "التقييم", "value": f"**{score}/10**"[:1024], "inline": True},
-        {"name": "المنافسة والتوقيت", "value": meta_value[:1024], "inline": True},
-        {"name": "سبب التقييم", "value": (score_info.get("reason") or "مطابق لمهاراتك")[:1024], "inline": False},
+        {"name": "مستوى الأولوية", "value": tier_badge[:1024], "inline": True},
+        {"name": "المنصة", "value": str(job["platform"])[:1024], "inline": True},
+        {"name": "الميزانية", "value": str(job["budget"])[:1024], "inline": True},
+        {"name": "التقييم / التسليم", "value": f"**{score}/10** | ⏱️ {content_pack['estimated_delivery']}"[:1024], "inline": True},
+        {"name": "سبب التقييم (100% AI-Solvable)", "value": (score_info.get("reason") or "قابل للحل الكامل عبر Gemini")[:1024], "inline": False},
     ]
 
-    proposal_clean = generated["proposal"].replace("```", "'''")
-    plan_clean = generated["action_plan"]
+    prop_clean = content_pack["proposal"].replace("```", "'''")
+    solver_clean = content_pack["gemini_solver_prompt"].replace("```", "'''")
 
-    proposal_section = f"📋 **العرض الجاهز للنسخ (اضغط للنسخ):**\n```text\n{proposal_clean}\n```"
-    plan_section = f"🛠️ **مسودة الحل وخطة العمل السريعة:**\n{plan_clean}"
-    combined_desc = f"{proposal_section}\n\n{plan_section}"
+    prop_block = f"✍️ **العرض الجاهز للنسخ (Proposal):**\n```text\n{prop_clean}\n```"
+    solver_block = f"🤖 **برومبت الحل الفوري (انسخه في Gemini لتوليد التسليم كاملاً):**\n```text\n{solver_clean}\n```"
+    combined = f"{prop_block}\n\n{solver_block}"
 
-    # Guarantee embed stays strictly under 4096 description chars and 6000 total embed chars
-    fields_char_len = sum(len(f["name"]) + len(f["value"]) for f in fields) + len(title) + 120
-    safe_desc_budget = min(3800, max(1200, 5600 - fields_char_len))
+    # Respect all Discord limits: field <= 1024, desc <= 4096, total embed <= 6000, follow-up <= 1950
+    overhead = sum(len(f["name"]) + len(f["value"]) for f in fields) + len(title) + 180
+    safe_desc_max = min(3800, max(1200, 5600 - overhead))
 
-    overflow_messages = []
-    if len(combined_desc) <= safe_desc_budget:
-        embed_desc = combined_desc
-    elif len(proposal_section) <= safe_desc_budget:
-        embed_desc = proposal_section
-        overflow_messages = split_text_chunks(plan_section, 1850)
+    followups = []
+    if len(combined) <= safe_desc_max:
+        embed_desc = combined
+    elif len(prop_block) <= safe_desc_max:
+        embed_desc = prop_block
+        solver_chunks = chunk_string(solver_clean, 1750)
+        for idx, ch in enumerate(solver_chunks, start=1):
+            hdr = (
+                f"🤖 **برومبت الحل الفوري (انسخه في Gemini لتوليد التسليم كاملاً) [{idx}/{len(solver_chunks)}]:**\n"
+                if len(solver_chunks) > 1
+                else "🤖 **برومبت الحل الفوري (انسخه في Gemini لتوليد التسليم كاملاً):**\n"
+            )
+            followups.append(f"{hdr}```text\n{ch}\n```"[:1950])
     else:
-        embed_desc = "📋 **العرض وخطة العمل مقسّمان أدناه تلقائياً لتجاوز حد Discord:**"
-        for part in split_text_chunks(proposal_clean, 1750):
-            overflow_messages.append(f"```text\n{part}\n```")
-        overflow_messages.extend(split_text_chunks(plan_section, 1850))
+        embed_desc = "📌 **العرض وبرومبت الحل الفوري مُرسلان أدناه في مربعات كود مقسّمة تلقائياً:**"
+        for ch in chunk_string(prop_clean, 1750):
+            followups.append(f"✍️ **العرض الجاهز للنسخ (Proposal):**\n```text\n{ch}\n```"[:1950])
+        for ch in chunk_string(solver_clean, 1750):
+            followups.append(f"🤖 **برومبت الحل الفوري (انسخه في Gemini لتوليد التسليم كاملاً):**\n```text\n{ch}\n```"[:1950])
 
     embed = {
         "title": title,
@@ -851,115 +968,114 @@ def send_discord_alert(job: dict, score_info: dict, generated: dict) -> bool:
         "color": color,
         "fields": fields,
         "footer": {
-            "text": f"Light: {score_info.get('model')} | Heavy: {generated.get('model')}"
+            "text": f"Score: {score_info.get('model')} | Solver: {content_pack.get('model')}"
         },
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
 
-    ok = post_to_discord(target_webhook, {"embeds": [embed]})
-    if ok:
-        for idx, msg in enumerate(overflow_messages, start=1):
-            content = f"📎 **تكملة ({idx}/{len(overflow_messages)}):**\n{msg}"[:2000]
-            post_to_discord(target_webhook, {"content": content})
-        channel_name = "GOLD" if is_gold else "NORMAL"
-        print(f"[DISCORD] Delivered {job['id']} (score={score}) -> {channel_name}.")
-    return ok
+    sent = post_discord(webhook, {"embeds": [embed]})
+    if sent:
+        for msg in followups:
+            post_discord(webhook, {"content": msg[:1950]})
+        channel_lbl = "GOLD" if is_gold else "NORMAL"
+        print(f"[DISCORD] Sent {job['id']} (tier={job['priority_tier']}, score={score}) -> {channel_lbl}.")
+    return sent
 
 
 # ==============================================================================
-# 9. Main Orchestrator
+# 10. Main Orchestrator
 # ==============================================================================
 def main():
-    zero_call_active = not TEST_MODE
-    print("=" * 68)
-    print("[BOOT] AI Freelance Sniper Agent")
-    print(
-        f"[MODE] GITHUB_EVENT_NAME={GITHUB_EVENT_NAME or 'local'} | "
-        f"TEST_MODE={TEST_MODE} ({'workflow_dispatch' if GITHUB_EVENT_NAME == 'workflow_dispatch' else GITHUB_EVENT_NAME or 'local'}) | "
-        f"Zero-Call Guard={'ACTIVE' if zero_call_active else 'BYPASSED (TEST)'}"
-    )
-    print("=" * 68)
+    mode_desc = "TEST_MODE=True (Manual Dispatch Only)" if TEST_MODE else "LIVE MODE (TEST_MODE=False enforced)"
+    print("=" * 72)
+    print(f"[START] AI Freelance Sniper (100% AI-Solvable Edition) | {mode_desc}")
+    print(f"[EVENT] GITHUB_EVENT_NAME={GITHUB_EVENT_NAME or 'local'} | INPUT_TEST_MODE={INPUT_TEST_MODE}")
+    print("=" * 72)
 
     if not GEMINI_API_KEY:
-        print("[ERROR] Missing GEMINI_API_KEY environment secret.")
+        print("[ERROR] GEMINI_API_KEY secret is missing.")
         sys.exit(1)
     if not (DISCORD_WEBHOOK_GOLD or DISCORD_WEBHOOK_NORMAL):
-        print("[ERROR] Missing Discord webhook secrets (DISCORD_WEBHOOK_GOLD / DISCORD_WEBHOOK_NORMAL).")
+        print("[ERROR] Discord webhook secrets are missing.")
         sys.exit(1)
 
     seen_list = load_seen_ids()
     seen_set = set(seen_list)
-    print(f"[STATE] Loaded {len(seen_set)} seen job IDs.")
+    print(f"[STATE] Loaded {len(seen_set)} seen IDs.")
 
+    # Poll all 7 free sources (isolated per-source error handling)
     all_jobs = []
-    all_jobs.extend(fetch_freelancer_jobs())
     all_jobs.extend(fetch_mostaql_jobs())
+    all_jobs.extend(fetch_khamsat_requests())
+    all_jobs.extend(fetch_nafezly_jobs())
     all_jobs.extend(fetch_reddit_jobs())
-    print(f"[FETCH] Total raw jobs collected across all platforms: {len(all_jobs)}")
+    all_jobs.extend(fetch_hn_jobs())
+    all_jobs.extend(fetch_remoteok_jobs())
+    all_jobs.extend(fetch_wwr_jobs())
+    print(f"[FETCH] Total raw listings collected from 7 free sources: {len(all_jobs)}")
 
     candidates, rejected_ids = prefilter_jobs(all_jobs, seen_set)
-    print(f"[FILTER] Candidates after local pre-filter: {len(candidates)} | Locally rejected: {len(rejected_ids)}")
+    print(f"[FILTER] Candidates ready for Gemini: {len(candidates)} | Rejected locally: {len(rejected_ids)}")
 
-    # Zero-Call Guard: exit cleanly with ZERO Gemini API calls if no candidate jobs exist
+    # Zero-Call Guard: exit cleanly with ZERO Gemini calls if no candidates
     if not candidates:
-        print("[ZERO-CALL GUARD] 0 candidate jobs found -> Exiting cleanly with 0 Gemini API calls.")
+        print("[ZERO-CALL GUARD] 0 candidates -> Exiting cleanly with 0 Gemini API calls.")
         if not TEST_MODE and rejected_ids:
             seen_list.extend(rejected_ids)
             save_seen_ids(seen_list)
         return
 
-    # Lazy Gemini Client & Model Discovery (only reached when >= 1 candidate job exists)
+    # Lazy Gemini Client & Dynamic Model Discovery
     client = genai.Client(api_key=GEMINI_API_KEY)
-    models_map = discover_models(client)
-    if not models_map["light"] and not models_map["heavy"]:
+    light_models, heavy_models = discover_models(client)
+    if not light_models and not heavy_models:
         print("[ERROR] No eligible Gemini models discovered.")
         sys.exit(1)
 
-    scores = batch_score_jobs(client, models_map, candidates)
-    print(f"[SCORING] Batch-scored {len(scores)}/{len(candidates)} candidate jobs in 1 call.")
+    scores = batch_score_jobs(client, light_models, candidates)
+    print(f"[SCORING] Scored {len(scores)}/{len(candidates)} jobs in 1 batch call.")
 
     alerts_sent = 0
     processed_ids = list(rejected_ids)
 
     for job in candidates:
         processed_ids.append(job["id"])
-        if not is_time_budget_ok(30.0):
+        if not has_time_budget(30.0):
             break
 
         info = scores.get(job["id"])
         if not info:
             if TEST_MODE:
-                info = {"score": 5, "language": job.get("lang", "en"), "reason": "معاينة تجريبية", "model": "fallback"}
+                info = {"score": 7, "language": job.get("lang", "en"), "reason": "معاينة تجريبية", "model": "test"}
             else:
                 continue
 
-        score = info["score"]
-        print(f"[EVAL] {job['id']} | {job['source']} | Score={score}/10 | {job['title'][:65]}")
+        sc = info["score"]
+        print(f"[EVAL] {job['id']} | Tier {job['priority_tier']} | {job['platform']} | Score={sc}/10 | {job['title'][:60]}")
 
-        qualifies = (score >= MIN_SCORE_TO_NOTIFY) or (TEST_MODE and score >= 1)
-        if not qualifies:
+        should_send = (sc >= MIN_SCORE_TO_SEND) or TEST_MODE
+        if not should_send:
             continue
-
         if alerts_sent >= MAX_ALERTS_PER_RUN:
             print(f"[GUARD] Reached MAX_ALERTS_PER_RUN ({MAX_ALERTS_PER_RUN}).")
             break
 
-        generated = generate_proposal_and_plan(client, models_map, job, info)
-        if not generated:
-            print(f"[WRITER] Skipping {job['id']} due to generation failure.")
+        content_pack = generate_proposal_and_plan(client, heavy_models, job, info)
+        if not content_pack:
+            print(f"[WRITER] Failed generating proposal/solver prompt for {job['id']}.")
             continue
 
-        if send_discord_alert(job, info, generated):
+        if send_discord_alert(job, info, content_pack):
             alerts_sent += 1
 
     if TEST_MODE:
-        print("[TEST_MODE] Run complete. seen_jobs.json intentionally NOT modified.")
+        print("[TEST_MODE] Completed safely without modifying seen_jobs.json.")
     else:
         seen_list.extend(processed_ids)
         save_seen_ids(seen_list)
 
-    elapsed = time.monotonic() - START_TIME
-    print(f"[DONE] Sent {alerts_sent} Discord alert(s) in {elapsed:.1f}s | DEAD_MODELS={sorted(DEAD_MODELS)}")
+    elapsed = time.monotonic() - START_MONO
+    print(f"[DONE] Sent {alerts_sent} alert(s) in {elapsed:.1f}s | DEAD_MODELS={sorted(DEAD_MODELS)}")
 
 
 if __name__ == "__main__":
