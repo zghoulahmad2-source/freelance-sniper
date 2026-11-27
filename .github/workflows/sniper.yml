@@ -2,12 +2,14 @@ name: AI Freelance Sniper
 
 on:
   schedule:
+    # بتوقيت عمّان (UTC+3): 08:07–09:52 صباحاً و 20:07–00:52 مساءً (كل 15 دقيقة على :07,:22,:37,:52)
     - cron: '7,22,37,52 5,6,17,18,19,20,21 * * *'
+    # نبضة منتصف الدوام: 13:37 ظهراً بتوقيت عمّان (بعيداً عن الشورتس :17 والوظائف :43 والكليبات :15)
     - cron: '37 10 * * *'
   workflow_dispatch:
     inputs:
       test_mode:
-        description: 'وضع الاختبار (true = فحص 3 مشاريع فقط بدون حفظ seen_jobs | false = تشغيل فعلي)'
+        description: 'وضع التجربة (يفحص آخر 3 مشاريع فقط دون حفظ seen_jobs.json)'
         required: true
         default: 'true'
         type: choice
@@ -19,7 +21,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: freelance-sniper
+  group: freelance-sniper-lock
   cancel-in-progress: false
 
 jobs:
@@ -31,7 +33,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.11
+      - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -46,14 +48,18 @@ jobs:
           DISCORD_WEBHOOK_GOLD: ${{ secrets.DISCORD_WEBHOOK_GOLD }}
           DISCORD_WEBHOOK_NORMAL: ${{ secrets.DISCORD_WEBHOOK_NORMAL }}
           GITHUB_EVENT_NAME: ${{ github.event_name }}
-          INPUT_TEST_MODE: ${{ github.event.inputs.test_mode }}
-          TEST_MODE: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.test_mode == 'true' }}
+          INPUT_TEST_MODE: ${{ github.event.inputs.test_mode || 'false' }}
         run: python sniper.py
 
-      - name: Commit & Push seen_jobs.json (Live Mode Only)
+      - name: Commit updated seen_jobs.json (Live Runs Only)
         if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.test_mode != 'true' }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add seen_jobs.json
-          git diff --staged --quiet || (git commit -m "chore: update seen_jobs.json [skip ci]" && git push)
+          if [[ -n $(git status --porcelain seen_jobs.json) ]]; then
+            git add seen_jobs.json
+            git commit -m "chore: update seen_jobs.json [skip ci]"
+            git push
+          else
+            echo "No changes to seen_jobs.json"
+          fi
